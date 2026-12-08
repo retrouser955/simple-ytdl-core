@@ -7,5 +7,6 @@ export default defineConfig({
     deps: {
         skipNodeModulesBundle: true
     },
-    dts: true
+    dts: true,
+    shims: true
 })

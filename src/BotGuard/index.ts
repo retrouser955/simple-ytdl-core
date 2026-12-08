@@ -20,7 +20,11 @@ export class BotGuardSimplified {
         if (bgSimplified && !force) return bgSimplified;
         if (bgSimplified) bgSimplified.shutdown();
 
-        const workerPath = isCJS ? path.join(__dirname, "BotGuard", "worker.cjs") : path.join(__dirname, "BotGuard", "worker.mjs");
+        const workerPath = path.join(
+            __dirname,
+            "BotGuard",
+            `worker.${isCJS ? "c" : "m"}js`
+        );
 
         const worker = new Worker(workerPath);
 
@@ -28,13 +32,13 @@ export class BotGuardSimplified {
             throw new Error("Worker failed to initialize,", {
                 cause: err
             })
-        })
+        });
 
         worker.unref();
 
         const botguardSimplified = new BotGuardSimplified(innertube, worker);
 
-        return botguardSimplified
+        return botguardSimplified;
     }
 
     private generateExecId() {
