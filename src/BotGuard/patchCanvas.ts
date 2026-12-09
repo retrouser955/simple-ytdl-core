@@ -1,12 +1,13 @@
 import { createCanvas, ImageData as NapiImageData } from "@napi-rs/canvas"
 import type { JSDOM } from "jsdom"
 
-let canvasPatched = false;
+// Per window: each BotGuard session creates a new JSDOM window, with its own (unpatched) HTMLCanvasElement
+const patchedWindows = new WeakSet<object>();
 
 export function patchCanvasSupport() {
-    if (canvasPatched) return;
     const window = globalThis.window as unknown as JSDOM['window'] | undefined;
     if (!window) throw new Error("Window is not found. Please create a virtual dom first.");
+    if (patchedWindows.has(window)) return;
 
     const HTMLCanvasElement = window.HTMLCanvasElement;
 
@@ -68,5 +69,5 @@ export function patchCanvasSupport() {
         })
     }
 
-    canvasPatched = true;
+    patchedWindows.add(window);
 }

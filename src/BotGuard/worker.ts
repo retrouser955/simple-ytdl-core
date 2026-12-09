@@ -10,12 +10,27 @@ import { parentPort } from "node:worker_threads";
 import { BotguardOperations, GenerateToken, Shutdown, WorkerResponse } from "./types";
 
 let bgSimplified: BotGuardSimplifiedWorker | undefined = undefined;
+let bgSimplifiedPromise: Promise<BotGuardSimplifiedWorker> | undefined = undefined;
 const requestKey = 'O43z0dpjhgX20SCx4KAo';
 
-parentPort?.on("message", async (value: GenerateToken | Shutdown) => {
-    const botguard = await BotGuardSimplifiedWorker.create();
+// The worker has its own ytdlDebugger: send its messages to the main thread's
+ytdlDebugger.onDebug((text) => parentPort?.postMessage({ debug: text }));
 
+const SESSION_REFRESH_MARGIN_MS = 10 * 60 * 1000;
+
+parentPort?.on("message", async (value: GenerateToken | Shutdown) => {
     try {
+        if (value.op === BotguardOperations.ShutDown) {
+            bgSimplified?.shutdown();
+            parentPort?.postMessage({
+                exec: value.exec,
+                d: {}
+            } as WorkerResponse<{}>);
+            return;
+        }
+
+        const botguard = await BotGuardSimplifiedWorker.create();
+
         if (value.op === BotguardOperations.BindingToken) {
             const token = await botguard.createBindingToken(value.d.binder);
             const response: WorkerResponse<string> = {
@@ -46,12 +61,6 @@ parentPort?.on("message", async (value: GenerateToken | Shutdown) => {
             } else {
                 parentPort?.postMessage(response);
             }
-        } else if (value.op === BotguardOperations.ShutDown) {
-            botguard.shutdown();
-            parentPort?.postMessage({
-                exec: value.exec,
-                d: {}
-            } as WorkerResponse<{}>);
         }
     } catch (error) {
         if (error instanceof Error) {
@@ -74,18 +83,37 @@ class BotGuardSimplifiedWorker {
     constructor(
         public _botguard: BotGuardClient,
         public minter: WebPoMinter,
-        private window: JSDOM['window']
+        private window: JSDOM['window'],
+        public expiresAt: number
     ) { }
 
-    static async create(agent?: string, force = false) {
-        if (bgSimplified && !force) return bgSimplified;
-        if (bgSimplified) bgSimplified.shutdown();
+    get isExpiring() {
+        return Date.now() >= this.expiresAt - SESSION_REFRESH_MARGIN_MS;
+    }
 
+    static async create(agent?: string, force = false): Promise<BotGuardSimplifiedWorker> {
+        if (bgSimplified && !force && !bgSimplified.isExpiring) return bgSimplified;
+        // Messages that arrive while the session is being created share it
+        if (bgSimplifiedPromise && !force) return bgSimplifiedPromise;
+        if (bgSimplified) {
+            ytdlDebugger.debug(force ? "Recreating the BotGuard session" : "The BotGuard integrity token expires soon, creating a new session");
+            bgSimplified.shutdown();
+        }
+
+        bgSimplifiedPromise = BotGuardSimplifiedWorker.createSession(agent);
+        try {
+            bgSimplified = await bgSimplifiedPromise;
+            return bgSimplified;
+        } finally {
+            bgSimplifiedPromise = undefined;
+        }
+    }
+
+    private static async createSession(agent?: string): Promise<BotGuardSimplifiedWorker> {
         const dom = new JSDOM('<!DOCTYPE html><html lang="en"><head><title></title></head><body></body></html>', {
             url: 'https://www.youtube.com',
             referrer: 'https://www.youtube.com/',
-            // @ts-ignore
-            userAgent: agent ?? USER_AGENT,
+            resources: { userAgent: agent ?? USER_AGENT },
         });
 
         const pageResponse = await fetch('https://www.youtube.com', {
@@ -113,9 +141,9 @@ class BotGuardSimplifiedWorker {
             origin: dom.window.origin
         });
 
-        if (!('navigator' in globalThis)) {
-            Object.defineProperty(globalThis, 'navigator', { value: dom.window.navigator });
-        }
+        // Node 21+ has its own navigator (userAgent "Node.js/22", no plugins...), so "if not defined" never replaced it.
+        // BotGuard then attests a Node environment: most sessions mint tokens YouTube rejects (SABR stops after ~1 MB / a minute).
+        Object.defineProperty(globalThis, 'navigator', { value: dom.window.navigator, configurable: true, writable: true });
 
         patchCanvasSupport()
 
@@ -169,10 +197,10 @@ class BotGuardSimplifiedWorker {
 
         const webPoMinter = await WebPoMinter.create(integrityTokenData, webPoSignalOutput);
 
-        const botguardSimplified = new BotGuardSimplifiedWorker(botGuardClient, webPoMinter, globalThis['window'] as unknown as JSDOM['window']);
-        bgSimplified = botguardSimplified;
+        const ttlMs = (estimatedTtlSecs > 0 ? estimatedTtlSecs : 12 * 60 * 60) * 1000;
+        ytdlDebugger.debug(`BotGuard session ready (integrity token valid for ${Math.round(ttlMs / 60000)} minutes)`);
 
-        return botguardSimplified
+        return new BotGuardSimplifiedWorker(botGuardClient, webPoMinter, globalThis['window'] as unknown as JSDOM['window'], Date.now() + ttlMs);
     }
 
     createBindingToken(videoId: string) {
