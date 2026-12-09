@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import path from "node:path";
 import { BotguardOperations, GenerateToken, Shutdown, WorkerResponse } from "./types";
 import { Worker } from "node:worker_threads";
+import { ytdlDebugger } from "../Debugger";
 
 const isCJS = typeof require !== "undefined";
 
@@ -37,6 +38,7 @@ export class BotGuardSimplified {
         worker.unref();
 
         const botguardSimplified = new BotGuardSimplified(innertube, worker);
+        bgSimplified = botguardSimplified;
 
         return botguardSimplified;
     }
@@ -47,7 +49,14 @@ export class BotGuardSimplified {
 
     private createWorkerPromise<T>(execId: string) {
         return new Promise<T>((res, rej) => {
-            const workerListener = (ev: WorkerResponse<T>) => {
+            const workerListener = (ev: WorkerResponse<T> | { debug: string }) => {
+                // Debug messages of the worker (it has its own ytdlDebugger). Forwarded here, by the first pending request only,
+                // rather than with a permanent listener: that would keep the unref'd worker referenced
+                if ("debug" in ev) {
+                    if (this.worker.listeners("message")[0] === workerListener)
+                        ytdlDebugger.debug(`(BotGuard worker) ${ev.debug.replace("[YouTubeDL]: ", "")}`);
+                    return;
+                }
                 if (ev.exec === execId) {
                     if ((ev as any).d) {
                         cleanup();
