@@ -8,8 +8,15 @@ import { BotGuardSimplified } from "../BotGuard";
 const TEN_MB = 10 * 1024 * 1024;
 const wait = (ms: number) => new Promise((res) => setTimeout(res, ms));
 
+/**
+ * requirePoToken: the media requests need a PoToken (GVS token, bound to the video ID), added as the `pot` parameter.
+ * requireDecipher: the URLs are signed / throttled and go through youtubei.js's player (needs a JS evaluator).
+ */
 export type ClientList = { client: Types.InnerTubeClient, requirePoToken: boolean, requireDecipher: boolean }[];
 
+// Clients that need no PoToken first (yt-dlp's PO Token Guide: VISIONOS and WEB_EMBEDDED need none, MWEB needs one for
+// media requests, and may only get SABR formats). WEB_EMBEDDED is last: youtubei.js 18.3 can get "This video is unavailable"
+// (152-18) with it. Not ANDROID_VR: its media requests got 403 as a guest (December 2026).
 const RELIABLE_CLIENTS: ClientList = [
     {
         client: "VISIONOS",
@@ -23,7 +30,7 @@ const RELIABLE_CLIENTS: ClientList = [
     },
     {
         client: "WEB_EMBEDDED",
-        requirePoToken: true,
+        requirePoToken: false,
         requireDecipher: true
     }
 ] as const;
@@ -33,31 +40,30 @@ export async function createAdaptiveStreamMultiStep(innertube: Innertube, videoI
 
     let firstRun = true;
     let poToken: string | undefined = undefined;
+    const errors: Error[] = [];
 
     for (const client of clientList ?? RELIABLE_CLIENTS) {
-        if (!firstRun) {
-            await wait(500);
-            firstRun = false;
-        }
+        if (!firstRun) await wait(500);
+        firstRun = false;
 
         ytdlDebugger.debug(`Attempting to download video using ${client.client}...`);
         try {
             if (client.requirePoToken && !poToken) {
-                const accountInfo = await innertube.account.getInfo().catch(_ => null);
-                const dataSyncId = accountInfo?.contents?.contents[0]?.endpoint?.payload?.supportedTokens?.[2]?.datasyncIdToken?.datasyncIdToken ?? innertube.session.context.client.visitorData;
+                // Media (GVS) tokens are bound to the video ID now, not to the session (BgUtils README, yt-dlp PO Token Guide)
                 const botguard = await BotGuardSimplified.create(innertube);
-
-                poToken = await botguard.createBindingToken(dataSyncId);
+                poToken = await botguard.createBindingToken(videoId);
             }
             const stream = await createAdaptiveStream(innertube, videoId, client.client, client.requirePoToken ? poToken : undefined, client.requireDecipher);
             return stream;
-        } catch {
-            ytdlDebugger.debug(`Downloading of video failed with ${client.client}.`);
-            continue;
+        } catch (err) {
+            const error = err instanceof Error ? err : new Error(String(err));
+            ytdlDebugger.debug(`Downloading of video failed with ${client.client}: ${error.message}`);
+            errors.push(new Error(`${client.client}: ${error.message}`, { cause: error }));
         }
     }
 
-    throw new Error("Stream extraction failed")
+    // Each client's reason, instead of a bare "failed"
+    throw new AggregateError(errors, `Stream extraction failed with every client (${errors.map(error => error.message).join(" | ")})`);
 }
 
 export async function createAdaptiveStream(innertube: Innertube, videoId: string, client?: Types.InnerTubeClient, poToken?: string, decipher = false) {
@@ -66,13 +72,27 @@ export async function createAdaptiveStream(innertube: Innertube, videoId: string
         po_token: poToken as string
     });
 
+    // getBasicInfo doesn't throw for unplayable videos (bot check, age restriction, removed...): stop with YouTube's reason
+    const playability = info.playability_status;
+    if (playability && playability.status !== "OK") {
+        throw new Error(`Not playable (${playability.status}${playability.reason ? `: ${playability.reason}` : ""})`);
+    }
+
     const format = info.chooseFormat({
         type: "audio",
         quality: "best",
         format: "any"
     });
 
-    const url = decipher ? await format.decipher(innertube.session.player) : format.url;
+    let url = decipher ? await format.decipher(innertube.session.player) : format.url;
+
+    // youtubei.js only adds `pot` to media URLs from Innertube.create({ po_token }): the token minted for this video
+    // is added here (the player request alone doesn't make the media requests valid)
+    if (url && poToken) {
+        const withToken = new URL(url);
+        withToken.searchParams.set("pot", poToken);
+        url = withToken.toString();
+    }
 
     if (!format || !url || !format.content_length) {
         throw new Error("Unable to find matching formats.");
