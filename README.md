@@ -144,7 +144,7 @@ const { EnabledTrackTypes } = require('googlevideo/utils')
 
 # Advanced
 
-For advanced users, `simple-ytdl-core` also exposes `BotGuardSimplified` API (which itself is based on `bgutils-js`). This API is the backbone for the downloader's built in PO-Token extraction. It runs a worker based po-token extraction code used by both adaptive and sabr streams.
+For advanced users, `simple-ytdl-core` also exposes `BotGuardSimplified` API (which itself is based on `bgutils-js`). This API is the backbone for the downloader's built in PO-Token extraction. It runs the po-token extraction in a separate process (the "worker"), used by both adaptive and sabr streams.
 
 ```ts
 const { BotGuardSimplified } = require("simple-ytdl-core");
@@ -160,6 +160,8 @@ const { Innertube } = require("youtubei.js");
     const uint8Token = await botguard.createUnsafeBindingToken("y1uzBncUsQQ");
     // generate a 'cold start' placeholder token
     const coldstartToken = await botguard.generatePlaceholder("y1uzBncUsQQ");
+    // start over with a new BotGuard session (new challenge and integrity token)
+    await botguard.refreshSession();
 
     // shut down the botguard client
     // this will still keep the worker alive for future use cases
@@ -167,3 +169,11 @@ const { Innertube } = require("youtubei.js");
     await botguard.shutdown();
 })()
 ```
+
+## Time zone
+
+YouTube flags BotGuard attestations made in a UTC+0 time zone (UTC, GMT, London in winter...): the PO tokens are accepted
+for about a minute, then SABR streams fail with `Stream protection attestation rejected`. Servers and containers usually
+run in UTC, so when the host is in a UTC+0 zone, the BotGuard process runs in another one: the session's
+(`Innertube.create({ timezone: "Europe/Paris" })`) if it isn't UTC+0, otherwise `America/New_York`. The rest of your
+application keeps its own time zone.
