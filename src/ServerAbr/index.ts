@@ -1,5 +1,5 @@
 import type Innertube from "youtubei.js";
-import { Platform, Types, type YT, Constants, IPlayerResponse, YTNodes } from "youtubei.js";
+import { Platform, Types, Constants, IPlayerResponse, YTNodes } from "youtubei.js";
 import { PlayabilityStatus, type SabrPlaybackOptions, SabrStream } from "googlevideo/sabr-stream"
 import { SabrFormat } from "googlevideo/shared-types";
 import { BotGuardSimplified } from "../BotGuard";
@@ -111,47 +111,28 @@ const DEFAULT_OPTIONS: Omit<SabrPlaybackOptions, "isPostLiveDvr"> = {
     videoPreferences: {}
 };
 
-Platform.shim.eval = async (data: Types.BuildScriptResult, env: Record<string, Types.VMPrimative>) => {
-    const properties = [];
-
-    if (env.n) {
-        properties.push(`n: exportedVars.nFunction("${env.n}")`);
-    }
-
-    if (env.sig) {
-        properties.push(`sig: exportedVars.sigFunction("${env.sig}")`);
-    }
-
-    const code = `${data.output}\nreturn { ${properties.join(', ')} }`;
-
-    return new Function(code)();
-};
+// youtubei.js needs a JavaScript evaluator to decipher stream URLs; its default one only throws. Since v18 the script it
+// passes already ends with `return process(n, sp, s)`: the documented evaluator just runs it
+// (https://ytjs.dev/guide/getting-started.html#providing-a-custom-javascript-interpreter).
+// An evaluator installed by the application is kept.
+if (Platform.shim.eval.name === "evaluate") {
+    Platform.shim.eval = async (data: Types.BuildScriptResult, _env: Record<string, Types.VMPrimative>) => new Function(data.output)();
+}
 
 export async function createSabrStream(innertube: Innertube, videoId: string, options: Omit<SabrPlaybackOptions, "isPostLiveDvr"> = DEFAULT_OPTIONS) {
     const botguard = await BotGuardSimplified.create(innertube);
 
-    let accountInfo: null | YT.AccountInfo = null;
-
-    try {
-        accountInfo = await innertube.account.getInfo();
-    } catch {
-        // no-op
-    }
-
-    const dataSyncId = accountInfo
-        ?.contents
-        ?.contents[0]
-        ?.endpoint
-        ?.payload
-        ?.supportedTokens?.[2]
-        ?.datasyncIdToken
-        ?.datasyncIdToken ??
-        innertube.session.context.client.visitorData;
-
+    // SABR (WEB client) uses tokens bound to the video ID (googlevideo's examples, LuanRT/googlevideo#38): a session-bound
+    // token isn't needed. Given to the stream from the start, so its first requests aren't sent without one.
     const contentPoToken = await botguard.createBindingToken(videoId);
-    const poToken = await botguard.createBindingToken(dataSyncId);
 
     const playerResponse = await makePlayerRequest(innertube, videoId) as IPlayerResponse;
+
+    // Unplayable (removed, private, bot check, age restriction...): YouTube's reason, instead of a missing-URL error later
+    const playability = playerResponse.playability_status;
+    if (playability && playability.status !== "OK") {
+        throw new Error(`Not playable (${playability.status}${playability.reason ? `: ${playability.reason}` : ""})`);
+    }
 
     const heartbeatParams = playerResponse.heartbeat_params;
 
@@ -234,37 +215,25 @@ export async function createSabrStream(innertube: Innertube, videoId: string, op
         videoId
     });
 
-    // let protectionFailureCount = 0;
-    // let lastStatus: any = null;
-
-    // serverAbrStream.on("streamProtectionStatusUpdate", async (statusUpdate: any) => {
-    //     if (statusUpdate.status !== lastStatus) {
-    //         ytdlDebugger.debug("Stream Protection Status Update: \n" + JSON.stringify(statusUpdate, null, 2));
-    //         lastStatus = statusUpdate.status;
-    //     }
-    //     if (statusUpdate.status === 2) {
-    //         protectionFailureCount = Math.min(protectionFailureCount + 1, 10);
-    //         if (protectionFailureCount === 1 || protectionFailureCount % 5 === 0) ytdlDebugger.debug(`Rotating PO token... (attempt ${protectionFailureCount})`);
-
-    //         try {
-    //             const rotationMinter = await BotGuardSimplified.create(innertube, protectionFailureCount >= 3)
-    //             const placeholderToken = rotationMinter.generatePlaceholder(videoId);
-    //             serverAbrStream.
-    //                 serverAbrStream.setPoToken(placeholderToken);
-    //             const mintedPoToken = await rotationMinter.createBindingToken(videoId);
-    //             serverAbrStream.setPoToken(mintedPoToken);
-    //         } catch (err) {
-    //             if (protectionFailureCount === 1 || protectionFailureCount % 5 === 0)
-    //                 ytdlDebugger.debug("Failed to rotate PO token:" + err);
-
-    //         }
-    //     } else if (statusUpdate.status === 3) {
-    //         ytdlDebugger.debug("Stream protection rejected token (SPS 3). Resetting Botguard.");
-    //         botguard.shutdown();
-    //     } else {
-    //         protectionFailureCount = 0;
-    //     }
-    // });
+    // Stream protection: 2 = attestation pending, 3 = rejected. googlevideo re-mints a token for each (onMintPoToken) and
+    // fails once the server's retry budget is spent. A rejection means YouTube distrusts the BotGuard session: replace it
+    // once (new challenge and integrity token), so the next re-mints come from a fresh attestation instead of the same one.
+    let lastProtectionStatus: number | undefined;
+    let sessionRefreshed = false;
+    serverAbrStream.on("streamProtectionStatusUpdate", (update) => {
+        if (update.status !== lastProtectionStatus) {
+            ytdlDebugger.debug(`Stream protection status: ${update.status} (max retries: ${update.maxRetries ?? "default"})`);
+            lastProtectionStatus = update.status;
+        }
+        if (update.status === 3 && !sessionRefreshed) {
+            sessionRefreshed = true;
+            ytdlDebugger.debug("YouTube rejected the PoToken: creating a new BotGuard session");
+            BotGuardSimplified.create(innertube)
+                .then(minter => minter.refreshSession())
+                .catch(err => ytdlDebugger.debug(`Couldn't refresh the BotGuard session: ${err instanceof Error ? err.message : err}`));
+        }
+    });
+    serverAbrStream.on("error", (err) => ytdlDebugger.debug(`SABR stream error: ${err.message}`));
 
     if (options.enabledTrackTypes === EnabledTrackTypes.AUDIO_ONLY) {
         const streams = serverAbrStream.start({

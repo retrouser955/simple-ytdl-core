@@ -6,26 +6,39 @@ import { JSDOM } from "jsdom";
 import type { IRawResponse } from "youtubei.js"
 import { ytdlDebugger } from "../Debugger";
 import { patchCanvasSupport } from "./patchCanvas";
-import { parentPort } from "node:worker_threads";
-import { BotguardOperations, GenerateToken, Shutdown, WorkerResponse } from "./types";
+import { BotguardOperations, GenerateToken, Refresh, Shutdown, WorkerResponse } from "./types";
+
+// Runs in a child process (not a Worker thread): the time zone can only be changed for a whole process.
+// BotGuard reads it from Date, and YouTube flags attestations made in a UTC+0 zone (see botguardTimeZone in index.ts)
+if (process.env.SIMPLE_YTDL_BOTGUARD_TZ) process.env.TZ = process.env.SIMPLE_YTDL_BOTGUARD_TZ;
+
+const send = (message: unknown) => process.send?.(message);
+// The parent is gone (crashed, killed...): don't stay behind
+process.on("disconnect", () => process.exit(0));
 
 let bgSimplified: BotGuardSimplifiedWorker | undefined = undefined;
 let bgSimplifiedPromise: Promise<BotGuardSimplifiedWorker> | undefined = undefined;
 const requestKey = 'O43z0dpjhgX20SCx4KAo';
 
 // The worker has its own ytdlDebugger: send its messages to the main thread's
-ytdlDebugger.onDebug((text) => parentPort?.postMessage({ debug: text }));
+ytdlDebugger.onDebug((text) => send({ debug: text }));
 
 const SESSION_REFRESH_MARGIN_MS = 10 * 60 * 1000;
 
-parentPort?.on("message", async (value: GenerateToken | Shutdown) => {
+process.on("message", async (value: GenerateToken | Shutdown | Refresh) => {
     try {
         if (value.op === BotguardOperations.ShutDown) {
             bgSimplified?.shutdown();
-            parentPort?.postMessage({
+            send({
                 exec: value.exec,
                 d: {}
             } as WorkerResponse<{}>);
+            return;
+        }
+
+        if (value.op === BotguardOperations.Refresh) {
+            await BotGuardSimplifiedWorker.create(undefined, true);
+            send({ exec: value.exec, d: {} } as WorkerResponse<{}>);
             return;
         }
 
@@ -38,7 +51,7 @@ parentPort?.on("message", async (value: GenerateToken | Shutdown) => {
                 exec: value.exec
             }
 
-            parentPort?.postMessage(response);
+            send(response);
         } else if (value.op === BotguardOperations.PlaceholderToken) {
             const token = botguard.generatePlaceholder(value.d.binder);
             const response: WorkerResponse<string> = {
@@ -46,7 +59,7 @@ parentPort?.on("message", async (value: GenerateToken | Shutdown) => {
                 exec: value.exec
             }
 
-            parentPort?.postMessage(response);
+            send(response);
         } else if (value.op === BotguardOperations.UnsafeBindingToken) {
             const token = await botguard.createUnsafeBindingToken(value.d.binder);
             const response: WorkerResponse<Uint8Array<ArrayBufferLike>> = {
@@ -54,22 +67,16 @@ parentPort?.on("message", async (value: GenerateToken | Shutdown) => {
                 exec: value.exec
             }
 
-            const buffer = token.buffer;
-
-            if (buffer instanceof ArrayBuffer) {
-                parentPort?.postMessage(response, [buffer])
-            } else {
-                parentPort?.postMessage(response);
-            }
+            send(response);
         }
     } catch (error) {
         if (error instanceof Error) {
-            parentPort?.postMessage({
+            send({
                 e: error,
                 exec: value.exec
             } as WorkerResponse<void>);
         } else {
-            parentPort?.postMessage({
+            send({
                 e: "An unknown error occured",
                 exec: value.exec
             } as WorkerResponse<void>);
@@ -184,9 +191,15 @@ class BotGuardSimplifiedWorker {
             body: JSON.stringify(payload)
         });
 
-        const integrityTokenJson = await integrityTokenResponse.json() as [string, number, number, string];
+        if (!integrityTokenResponse.ok) throw new Error(`GenerateIT failed (HTTP ${integrityTokenResponse.status})`);
+        const integrityTokenJson = await integrityTokenResponse.json() as [string | null, number, number, string];
 
         const [integrityToken, estimatedTtlSecs, mintRefreshThreshold, websafeFallbackToken] = integrityTokenJson;
+        // A broken environment gets [null, ttl, null, fallback]: the minter would only produce rejected tokens
+        if (typeof integrityToken !== "string" || !integrityToken) throw new Error("BotGuard returned no integrity token (the attestation environment is broken)");
+        // Measured: 64 bytes when the attestation passed, 66-68 when YouTube flagged it (e.g. a UTC+0 time zone).
+        // Only a hint (undocumented), so it is logged, not enforced
+        ytdlDebugger.debug(`Integrity token: ${Buffer.from(integrityToken, "base64url").length} bytes (64 when the attestation passed, 66-68 when flagged)`);
 
         const integrityTokenData = {
             integrityToken,
